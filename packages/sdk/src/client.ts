@@ -9,7 +9,7 @@
  * Pass `publicKey` and `signTransaction` (Freighter's, or a Keypair) to send
  * transactions; reads work without them.
  */
-import { contract, rpc, xdr } from "@stellar/stellar-sdk";
+import { contract, nativeToScVal, rpc, xdr } from "@stellar/stellar-sdk";
 import { checkKeeperAuth } from "./auth.js";
 import { RestoreRequiredError, SoroCronError, parseContractError } from "./errors.js";
 import type { NetworkConfig } from "./networks.js";
@@ -45,8 +45,40 @@ export interface Prepared<T> {
   send(): Promise<Sent<T>>;
 }
 
-/** Fallback page size for registries without `limits()`. */
+/**
+ * A simulated transaction that this client will not sign or send: what
+ * admin tooling passes around for a multisig to sign and submit.
+ */
+export interface UnsignedTransaction<T> {
+  /** The assembled transaction envelope (base64 XDR), simulated, with no signatures. */
+  xdr: string;
+  result: T;
+  /** Resource fee from simulation, in stroops (excludes the inclusion fee). */
+  resourceFee: bigint;
+  /**
+   * Accounts other than the transaction source whose authorization entries
+   * must be signed before submitting. Empty when the source is the admin.
+   */
+  signers: string[];
+}
+
+/**
+ * Fallback page size for registries without `limits()`. It mirrors
+ * `MAX_GET_JOBS_LIMIT` in contracts/registry/src/lib.rs, the most `get_jobs`
+ * returns in one call: if it were larger, `getJobs` would silently return
+ * fewer jobs than asked and `allJobs` could skip some. `client.test.ts`
+ * fails when the two differ. Registries with `limits()` report their own.
+ */
 export const PAGE_SIZE = 50;
+
+export interface JobExecutionsOptions {
+  /** First ledger to search. Default: as far back as the RPC server keeps events. */
+  startLedger?: number;
+  /** Return at most this many runs, the newest ones. Default: every run found. */
+  limit?: number;
+  /** Events per RPC request (RPC maximum 10,000). Default 1,000. */
+  pageSize?: number;
+}
 
 type Method = (args?: Record<string, unknown>) => Promise<contract.AssembledTransaction<unknown>>;
 
@@ -56,6 +88,13 @@ export class SoroCron {
    * the network minimum. Keepers raise it when the network is congested.
    */
   inclusionFee?: number;
+
+  /**
+   * Seconds an unsigned admin transaction stays valid after it is built.
+   * Unset uses stellar-sdk's default of five minutes; raise it when a
+   * multisig needs longer to collect signatures.
+   */
+  adminTimeout?: number;
 
   private constructor(
     private readonly client: contract.Client & Record<string, Method>,
@@ -252,6 +291,11 @@ export class SoroCron {
     return this.read("pending_upgrade");
   }
 
+  /** Account proposed with `propose_admin` that hasn't accepted yet. */
+  pendingAdmin(): Promise<string | undefined> {
+    return this.read("pending_admin");
+  }
+
   /** Seconds an announced upgrade waits before it can be installed (v5+). */
   upgradeDelay(): Promise<bigint> {
     return this.read("upgrade_delay");
@@ -284,6 +328,36 @@ export class SoroCron {
     return page.events.map(toExecution).filter((x): x is Execution => x !== undefined);
   }
 
+  /**
+   * One job's `JobExecuted` receipts, newest first. The RPC server filters by
+   * the job id topic, so other jobs' events are never downloaded, and pages
+   * are followed until the server has nothing newer. Only runs inside the
+   * server's event retention window (hours to a week) are found.
+   */
+  async jobExecutions(jobId: bigint, options: JobExecutionsOptions = {}): Promise<Execution[]> {
+    const pageSize = options.pageSize ?? 1_000;
+    const topics = [topicFilter("job_executed", [nativeToScVal(jobId, { type: "u64" }), "*"])];
+    const runs: Execution[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.events(
+        cursor === undefined
+          ? { startLedger: options.startLedger ?? 1, topics, limit: pageSize }
+          : { cursor, topics, limit: pageSize },
+      );
+      for (const event of page.events) {
+        const run = toExecution(event);
+        if (run?.jobId === jobId) runs.push(run);
+      }
+      // A short page is the end; a cursor that doesn't move would loop forever.
+      if (page.events.length < pageSize || !page.cursor || page.cursor === cursor) break;
+      cursor = page.cursor;
+    }
+    // The server returns events oldest first.
+    runs.reverse();
+    return options.limit === undefined ? runs : runs.slice(0, options.limit);
+  }
+
   /** Authoritative due check, including the job's resolver. */
   isDue(jobId: bigint): Promise<boolean> {
     return this.read("is_due", { job_id: jobId });
@@ -292,10 +366,15 @@ export class SoroCron {
   // --------------------------------------------------------------- writes
 
   /**
-   * Builds and simulates a call. Throws `SoroCronError` if the simulation
-   * says the contract would reject it, so nothing is sent for a doomed call.
+   * Builds and simulates a call with this client's account as the source.
+   * Throws `SoroCronError` if the simulation says the contract would reject
+   * it, so nothing is sent for a doomed call.
    */
-  private async prepare<T>(method: string, args: Record<string, unknown>): Promise<Prepared<T>> {
+  private async simulate<T>(
+    method: string,
+    args: Record<string, unknown>,
+    timeoutInSeconds?: number,
+  ): Promise<{ tx: contract.AssembledTransaction<unknown>; result: T; resourceFee: bigint }> {
     if (!this.publicKey) throw new Error("Connect a wallet (publicKey + signTransaction) to send transactions");
     const fn = this.client[method] as unknown as (
       args: Record<string, unknown>,
@@ -306,7 +385,10 @@ export class SoroCron {
     }
     let tx: contract.AssembledTransaction<unknown>;
     try {
-      tx = await fn.call(this.client, args, this.inclusionFee ? { fee: String(this.inclusionFee) } : undefined);
+      const options: contract.MethodOptions = {};
+      if (this.inclusionFee) options.fee = String(this.inclusionFee);
+      if (timeoutInSeconds) options.timeoutInSeconds = timeoutInSeconds;
+      tx = await fn.call(this.client, args, Object.keys(options).length ? options : undefined);
     } catch (err) {
       throw parseContractError(err) ?? err;
     }
@@ -327,6 +409,11 @@ export class SoroCron {
       checkKeeperAuth(tx.simulationData.result.auth, this.contractId, method);
     }
     const resourceFee = BigInt(tx.simulationData?.transactionData.resourceFee ?? 0n);
+    return { tx, result, resourceFee };
+  }
+
+  private async prepare<T>(method: string, args: Record<string, unknown>): Promise<Prepared<T>> {
+    const { tx, result, resourceFee } = await this.simulate<T>(method, args);
     return {
       result,
       resourceFee,
@@ -349,6 +436,13 @@ export class SoroCron {
 
   private async send<T>(method: string, args: Record<string, unknown>): Promise<Sent<T>> {
     return (await this.prepare<T>(method, args)).send();
+  }
+
+  /** Simulates a call and returns it unsigned, with no way to send it from here. */
+  private async prepareUnsigned<T>(method: string, args: Record<string, unknown> = {}): Promise<UnsignedTransaction<T>> {
+    if (!this.publicKey) throw new Error("Connect with publicKey set to the account that will sign (the admin) to build admin transactions");
+    const { tx, result, resourceFee } = await this.simulate<T>(method, args, this.adminTimeout);
+    return { xdr: tx.toXDR(), result, resourceFee, signers: tx.needsNonInvokerSigningBy() };
   }
 
   createJob(params: JobParams, deposit: bigint): Promise<Sent<bigint>> {
@@ -427,6 +521,119 @@ export class SoroCron {
   withdrawStakes(keepers: string[]): Promise<Sent<bigint[]>> {
     return this.send("withdraw_stakes", { keepers });
   }
+
+  // ---------------------------------------------------------------- admin
+  //
+  // Unsigned and simulated, with this client's `publicKey` (the admin, often
+  // a multisig) as the source. Nothing here signs or sends: pass `xdr` to the
+  // signers and submit it once it carries enough signatures.
+
+  /** `set_executor`: connects the executor contract. Works only once. */
+  prepareSetExecutor(executor: string): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_executor", { executor });
+  }
+
+  /** `propose_admin`: starts an admin handover; replaces any pending proposal. */
+  prepareProposeAdmin(newAdmin: string): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("propose_admin", { new_admin: newAdmin });
+  }
+
+  /**
+   * `accept_admin`: completes a handover. Signed by the proposed admin, so
+   * connect with that account as `publicKey`.
+   */
+  prepareAcceptAdmin(): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("accept_admin");
+  }
+
+  /** `cancel_admin_proposal`: withdraws a pending admin proposal. */
+  prepareCancelAdminProposal(): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("cancel_admin_proposal");
+  }
+
+  /** `set_paused`: the registry-wide emergency switch. */
+  prepareSetPaused(paused: boolean): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_paused", { paused });
+  }
+
+  /** `set_target_halted`: stops (or resumes) every job that calls `target`. */
+  prepareSetTargetHalted(target: string, halted: boolean): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_target_halted", { target, halted });
+  }
+
+  /** `set_min_stake`: the stake a keeper needs, in the stake token's smallest unit. */
+  prepareSetMinStake(minStake: bigint): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_min_stake", { min_stake: minStake });
+  }
+
+  /** `set_min_interval`: the shortest interval new jobs may use, in seconds; `0n` disables it. */
+  prepareSetMinInterval(minInterval: bigint): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_min_interval", { min_interval: minInterval });
+  }
+
+  /** `set_max_args`: the most arguments a job may store; `0` disables the check. */
+  prepareSetMaxArgs(maxArgs: number): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_max_args", { max_args: maxArgs });
+  }
+
+  /**
+   * `set_protocol_fee`: sends `protocolFeeBps` of every run's fee to
+   * `treasury`. `0` turns it off; a non-zero fee needs a treasury.
+   */
+  prepareSetProtocolFee(protocolFeeBps: number, treasury?: string): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_protocol_fee", { protocol_fee_bps: protocolFeeBps, treasury });
+  }
+
+  /** `set_max_failures`: consecutive target failures before a job pauses itself; `0` never pauses. */
+  prepareSetMaxFailures(maxFailures: number): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_max_failures", { max_failures: maxFailures });
+  }
+
+  /** `set_keeper_windows`: assigned-keeper window length in seconds; `0n` is first come, first served. */
+  prepareSetKeeperWindows(gracePeriod: bigint): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_keeper_windows", { grace_period: gracePeriod });
+  }
+
+  /** `set_unbonding_epoch`: groups unbonding into epochs of this many seconds; `0n` disables them. */
+  prepareSetUnbondingEpoch(unbondingEpoch: bigint): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_unbonding_epoch", { unbonding_epoch: unbondingEpoch });
+  }
+
+  /** `set_upgrade_delay`: seconds an announced upgrade waits; never below the unbonding time. */
+  prepareSetUpgradeDelay(upgradeDelay: bigint): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("set_upgrade_delay", { upgrade_delay: upgradeDelay });
+  }
+
+  /**
+   * `propose_upgrade`: announces new registry code. `wasmHash` is the
+   * uploaded WASM's 32-byte hash, as bytes or 64 hex characters. The result
+   * is when the upgrade can be applied (Unix seconds).
+   */
+  async prepareProposeUpgrade(wasmHash: Uint8Array | string): Promise<UnsignedTransaction<bigint>> {
+    return this.prepareUnsigned("propose_upgrade", { wasm_hash: toWasmHash(wasmHash) });
+  }
+
+  /** `apply_upgrade`: installs the pending upgrade once its delay has passed. */
+  prepareApplyUpgrade(): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("apply_upgrade");
+  }
+
+  /** `cancel_upgrade`: withdraws the pending upgrade. */
+  prepareCancelUpgrade(): Promise<UnsignedTransaction<void>> {
+    return this.prepareUnsigned("cancel_upgrade");
+  }
+}
+
+/** A WASM hash as 32 bytes, from bytes or 64 hex characters. */
+function toWasmHash(hash: Uint8Array | string): Uint8Array {
+  const bytes =
+    typeof hash !== "string"
+      ? Uint8Array.from(hash)
+      : /^[0-9a-fA-F]{64}$/.test(hash)
+        ? Uint8Array.from(hash.match(/../g)!, (h) => parseInt(h, 16))
+        : undefined;
+  if (bytes?.length !== 32) throw new Error("wasmHash must be 32 bytes or 64 hex characters");
+  return bytes;
 }
 
 /** Unwraps a contract `Result` from a simulation, throwing SoroCronError on `Err`. */
